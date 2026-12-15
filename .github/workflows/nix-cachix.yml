@@ -1,0 +1,111 @@
+name: Nix Build and Cachix
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    # Run daily at 03:30 Asia/Shanghai (19:30 UTC), ahead of nixos-config's 04:00 update
+    - cron: "30 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nix-cachix
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Update, build bay-browser, and push to Cachix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            warn-dirty = false
+
+      - name: Setup Cachix
+        if: env.CACHIX_AUTH_TOKEN != ''
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        uses: cachix/cachix-action@v18
+        with:
+          name: uontabc
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+          skipPush: true
+
+      - name: Check upstream Bay Linux release and update flake.lock
+        id: update
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          current_ver=$(jq -r '.version' sources.json)
+          latest_tag=$(gh api 'repos/krishkalaria12/bay/releases?per_page=30' \
+            --jq '[.[] | select(.draft == false and (.tag_name | startswith("linux-v")))][0].tag_name')
+
+          if [ -n "$latest_tag" ] && [ "$latest_tag" != "null" ]; then
+            latest_ver="${latest_tag#linux-v}"
+            if [ "$latest_ver" != "$current_ver" ]; then
+              echo "New Bay Linux release detected: ${current_ver} -> ${latest_ver}"
+              sums_url="https://github.com/krishkalaria12/bay/releases/download/${latest_tag}/bay-${latest_ver}-linux-SHA256SUMS"
+              hex=$(curl -fsSL "$sums_url" | awk -v f="bay-${latest_ver}-linux-x64.tar.xz" '$2 == f { print $1; exit }')
+              test -n "$hex"
+              sri=$(nix hash convert --hash-algo sha256 --to sri "$hex" 2>/dev/null || nix hash to-sri --type sha256 "$hex")
+              jq --arg v "$latest_ver" --arg h "$sri" '{version: $v, hash: $h}' sources.json > sources.json.tmp
+              mv sources.json.tmp sources.json
+            fi
+          fi
+
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            nix flake update
+          fi
+
+          if git diff --quiet sources.json flake.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "sources.json and flake.lock are already up to date."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff --stat sources.json flake.lock
+          fi
+
+      - name: Build and check bay-browser
+        if: github.event_name != 'schedule' || steps.update.outputs.changed == 'true'
+        run: |
+          nix flake check --option allow-import-from-derivation false
+          nix build --no-link --print-out-paths \
+            --option allow-import-from-derivation false \
+            '.#packages.x86_64-linux.bay-browser' > /tmp/built-paths
+
+      - name: Push to Cachix
+        if: env.CACHIX_AUTH_TOKEN != '' && (github.event_name != 'schedule' || steps.update.outputs.changed == 'true')
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          cachix push uontabc < /tmp/built-paths
+
+      - name: Commit and push updates
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.update.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sources.json flake.lock
+          ver=$(jq -r '.version' sources.json)
+          date_str=$(TZ=Asia/Shanghai date +%Y-%m-%d)
+          git commit -m "chore: update bay-browser (${ver}) and flake.lock (${date_str})"
+          git pull --rebase origin main
+          git push origin HEAD:main
