@@ -58,6 +58,7 @@ jobs:
           latest_tag=$(gh api 'repos/krishkalaria12/bay/releases?per_page=30' \
             --jq '[.[] | select(.draft == false and (.tag_name | startswith("linux-v")))][0].tag_name')
 
+          upstream_updated=false
           if [ -n "$latest_tag" ] && [ "$latest_tag" != "null" ]; then
             latest_ver="${latest_tag#linux-v}"
             if [ "$latest_ver" != "$current_ver" ]; then
@@ -68,10 +69,14 @@ jobs:
               sri=$(nix hash convert --hash-algo sha256 --to sri "$hex" 2>/dev/null || nix hash to-sri --type sha256 "$hex")
               jq --arg v "$latest_ver" --arg h "$sri" '{version: $v, hash: $h}' sources.json > sources.json.tmp
               mv sources.json.tmp sources.json
+              upstream_updated=true
             fi
           fi
 
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          # Refresh flake.lock only on a new Bay release or weekly on Mondays (Asia/Shanghai)
+          # to avoid uploading duplicate ~785 MiB builds to Cachix every day.
+          weekday=$(TZ=Asia/Shanghai date +%u)
+          if [ "$upstream_updated" = "true" ] || { [ "${{ github.event_name }}" = "schedule" ] && [ "$weekday" = "1" ]; }; then
             nix flake update
           fi
 
@@ -91,12 +96,20 @@ jobs:
             --option allow-import-from-derivation false \
             '.#packages.x86_64-linux.bay-browser' > /tmp/built-paths
 
-      - name: Push to Cachix
+      - name: Push and pin on Cachix
         if: env.CACHIX_AUTH_TOKEN != '' && (github.event_name != 'schedule' || steps.update.outputs.changed == 'true')
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN || secrets.CACHIX_TOKEN }}
         run: |
+          set -euo pipefail
           cachix push uontabc < /tmp/built-paths
+          out_path=$(head -n 1 /tmp/built-paths)
+          current_pin=$(cachix pins get uontabc bay-browser --json 2>/dev/null | jq -r '.lastRevision.storePath // empty' || true)
+          if [ "$current_pin" != "$out_path" ]; then
+            cachix pin uontabc bay-browser "$out_path" --keep-revisions 2
+          else
+            echo "Pin bay-browser already points to ${out_path}."
+          fi
 
       - name: Commit and push updates
         if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && steps.update.outputs.changed == 'true'
